@@ -1,0 +1,28 @@
+{
+  "name": "@struxa/auth",
+  "type": "module",
+  "exports": {
+    ".": {
+      "default": "./src/index.ts"
+    },
+    "./*": {
+      "default": "./src/*.ts"
+    }
+  },
+  "scripts": {},
+  "dependencies": {
+    "@better-auth/api-key": "catalog:",
+    "@better-auth/i18n": "catalog:",
+    "@struxa/db": "workspace:*",
+    "@struxa/env": "workspace:*",
+    "@types/nodemailer": "^8.0.0",
+    "better-auth": "catalog:",
+    "dotenv": "catalog:",
+    "nodemailer": "^9.0.3",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@struxa/config": "workspace:*",
+    "typescript": "catalog:"
+  }
+}

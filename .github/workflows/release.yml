@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.2.3)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: ${{ github.repository_owner }}
+
+jobs:
+  release:
+    name: Build, Push & Release
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Blacksmith Builder
+        uses: useblacksmith/setup-docker-builder@ab5c1da94f53f5cd75c1038092aa276dddfccbba # v1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve float tag
+        id: tags
+        run: echo "float=${{ inputs.prerelease == true && 'nightly' || 'latest' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push dashboard
+        uses: useblacksmith/build-push-action@fb9e3e6a9299c78462bfadd0d93352c316adc9b8 # v2
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/dashboard:${{ inputs.version }}
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/dashboard:${{ steps.tags.outputs.float }}
+          build-args: |
+            APP_VERSION=${{ inputs.version }}
+            COMMIT_SHA=${{ github.sha }}
+
+      - name: Build and push watchkeeper
+        uses: useblacksmith/build-push-action@fb9e3e6a9299c78462bfadd0d93352c316adc9b8 # v2
+        with:
+          context: .
+          file: apps/watchkeeper/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/watchkeeper:${{ inputs.version }}
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/watchkeeper:${{ steps.tags.outputs.float }}
+
+      - name: Build and push migrate
+        uses: useblacksmith/build-push-action@fb9e3e6a9299c78462bfadd0d93352c316adc9b8 # v2
+        with:
+          context: .
+          file: packages/db/Dockerfile
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/migrate:${{ inputs.version }}
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/migrate:${{ steps.tags.outputs.float }}
+
+      - name: Generate changelog
+        id: changelog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            # For pre-releases, diff against the immediately preceding tag (stable or pre-release)
+            PREV_TAG=$(git describe --tags --abbrev=0 HEAD 2>/dev/null || echo "")
+          else
+            # For stable releases, diff against the last stable tag so that commits
+            # already summarised in pre-releases are included in the full release notes.
+            PREV_TAG=$(git tag --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || echo "")
+          fi
+
+          if [ -z "$PREV_TAG" ]; then
+            RANGE="HEAD"
+          else
+            RANGE="${PREV_TAG}..HEAD"
+          fi
+
+          FEATURES=$(git log $RANGE --pretty=format:"- %s (%h)" --no-merges | grep -E "^- feat" || true)
+          FIXES=$(git log $RANGE --pretty=format:"- %s (%h)" --no-merges | grep -E "^- fix" || true)
+          OTHER=$(git log $RANGE --pretty=format:"- %s (%h)" --no-merges | grep -Ev "^- (feat|fix)" || true)
+
+          # Resolve the actual GitHub username per commit via the API instead of
+          # guessing from the freeform display name, so credits tag the right account.
+          declare -A seen
+          CREDITS=""
+          while IFS=' ' read -r sha email name; do
+            [[ "$email" == *"[bot]"* || "$name" == *"[bot]"* || "$email" == *"github-actions"* ]] && continue
+            [[ -n "${seen[$email]:-}" ]] && continue
+            seen[$email]=1
+            login=$(gh api "repos/${{ github.repository }}/commits/${sha}" --jq '.author.login // empty' 2>/dev/null || true)
+            CREDITS="${CREDITS}${login:-$name}"$'\n'
+          done < <(git log $RANGE --pretty=format:"%H %ae %aN" --no-merges)
+          CREDITS=$(printf '%s' "$CREDITS" | sed '/^$/d' | sort -u | sed 's|.*|[@&](https://github.com/&)|')
+
+          {
+            echo "body<<EOF"
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$FEATURES" ]; then
+              echo "### Features"
+              echo "$FEATURES"
+              echo ""
+            fi
+            if [ -n "$FIXES" ]; then
+              echo "### Bug Fixes"
+              echo "$FIXES"
+              echo ""
+            fi
+            if [ -n "$OTHER" ]; then
+              echo "### Other Changes"
+              echo "$OTHER"
+              echo ""
+            fi
+            if [ -n "$CREDITS" ]; then
+              echo "### Credits"
+              echo "$CREDITS"
+              echo ""
+            fi
+            echo "## Docker Images"
+            echo ""
+            echo '```sh'
+            echo "docker pull ghcr.io/${{ env.OWNER }}/dashboard:${{ inputs.version }}"
+            echo "docker pull ghcr.io/${{ env.OWNER }}/watchkeeper:${{ inputs.version }}"
+            echo "docker pull ghcr.io/${{ env.OWNER }}/migrate:${{ inputs.version }}"
+            echo '```'
+            echo ""
+            echo "## Deploy"
+            echo ""
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              echo "### Install"
+              echo '```sh'
+              echo "bash <(curl -fsSL https://install.struxa.cloud) --nightly"
+              echo '```'
+              echo ""
+              echo "### Update"
+              echo '```sh'
+              echo "bash <(curl -fsSL https://install.struxa.cloud) update --nightly"
+              echo '```'
+            else
+              echo "### Install"
+              echo '```sh'
+              echo "bash <(curl -fsSL https://install.struxa.cloud)"
+              echo '```'
+              echo ""
+              echo "### Update"
+              echo '```sh'
+              echo "bash <(curl -fsSL https://install.struxa.cloud) update"
+              echo '```'
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          body: ${{ steps.changelog.outputs.body }}
+          draft: true
+          prerelease: ${{ inputs.prerelease }}
+          files: docker-compose.prod.yml
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,453 @@
+"use client";
+
+import { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { useQuery, useMutation } from "@tanstack/react-query";
+import { useTranslations } from "next-intl";
+import { skipToken } from "@tanstack/react-query";
+import { toast } from "sonner";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@struxa/ui/components/dropdown-menu";
+import { ChevronRight, ChevronDown, Check } from "lucide-react";
+import { orpc } from "@/utils/orpc";
+import { UserCombobox } from "@/components/user-combobox";
+import { AllocationCombobox } from "@/components/allocation-combobox";
+import type { AllocationResult } from "@/components/allocation-combobox";
+import { AdditionalAllocations } from "@/components/additional-allocations";
+
+function StepIndicator({ current, steps }: { current: number; steps: string[] }) {
+  return (
+    <div className="flex items-center gap-2 border-b border-border bg-card px-6 py-4 overflow-x-auto">
+      {steps.map((label, i) => (
+        <div key={label} className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <div
+              className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold ${
+                i < current
+                  ? "bg-green-500 text-white"
+                  : i === current
+                  ? "bg-foreground text-background"
+                  : "bg-muted text-muted-foreground"
+              }`}
+            >
+              {i < current ? <Check className="h-3.5 w-3.5" /> : i + 1}
+            </div>
+            <span
+              className={`text-sm font-medium ${
+                i === current ? "text-foreground" : i < current ? "text-green-500" : "text-muted-foreground"
+              }`}
+            >
+              {label}
+            </span>
+          </div>
+          {i < steps.length - 1 && (
+            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/40 ml-1" />
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function dropdownTriggerClass() {
+  return "flex w-full items-center justify-between rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground outline-none transition-colors hover:border-ring data-[popup-open]:border-ring";
+}
+
+function dropdownContentClass() {
+  return "rounded-xl border border-border bg-card p-1 shadow-lg";
+}
+
+function dropdownItemClass() {
+  return "flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus:bg-muted focus:text-foreground";
+}
+
+function inputClass(mono?: boolean) {
+  return `w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground/50 focus:border-ring transition-colors${mono ? " font-mono" : ""}`;
+}
+
+export default function NewServerPage() {
+  const t = useTranslations("admin.servers");
+  const tc = useTranslations("common");
+
+  const STEPS = [
+    t("stepBasicInfo"),
+    t("stepNodeAllocation"),
+    t("stepNestEgg"),
+    t("stepResources"),
+    t("stepStartupVariables"),
+  ];
+
+  const router = useRouter();
+  const [step, setStep] = useState(0);
+
+  const [basicInfo, setBasicInfo] = useState({ name: "", description: "", userId: "" });
+  const [nodeAlloc, setNodeAlloc] = useState({ nodeId: "", allocationId: "" });
+  const [additionalAllocations, setAdditionalAllocations] = useState<AllocationResult[]>([]);
+  const [nestEgg, setNestEgg] = useState({ nestId: "", eggId: "", image: "" });
+  const [resources, setResources] = useState({
+    memory: 1024,
+    disk: 10240,
+    cpu: 100,
+    swap: 0,
+    io: 500,
+    threads: "",
+    oomDisabled: false,
+  });
+
+  const [variableValues, setVariableValues] = useState<Record<string, string>>({});
+  const [startOnCompletion, setStartOnCompletion] = useState(true);
+  const [skipScripts, setSkipScripts] = useState(false);
+
+  const createMutation = useMutation(
+    orpc.servers.create.mutationOptions({
+      onSuccess: () => { toast.success(tc("created")); router.push("/admin/servers" as never); },
+    }),
+  );
+
+  const { data: nodes } = useQuery(orpc.nodes.list.queryOptions());
+  const { data: nests } = useQuery(orpc.nests.list.queryOptions());
+  const { data: eggs } = useQuery(
+    orpc.eggs.listByNest.queryOptions({
+      input: nestEgg.nestId ? { nestId: nestEgg.nestId } : skipToken,
+    }),
+  );
+  const { data: selectedEgg } = useQuery(
+    orpc.eggs.get.queryOptions({
+      input: nestEgg.eggId ? { id: nestEgg.eggId } : skipToken,
+    }),
+  );
+
+  useEffect(() => {
+    if (!selectedEgg) return;
+    setVariableValues((prev) => {
+      const next = { ...prev };
+      for (const v of selectedEgg.variables) {
+        if (!(v.envVariable in next)) {
+          next[v.envVariable] = v.defaultValue ?? "";
+        }
+      }
+      return next;
+    });
+  }, [selectedEgg]);
+
+  function canProceed() {
+    if (step === 0) return basicInfo.name.trim().length > 0 && basicInfo.userId.trim().length > 0;
+    if (step === 1) return !!nodeAlloc.nodeId && !!nodeAlloc.allocationId;
+    if (step === 2) return !!nestEgg.eggId && !!nestEgg.image;
+    if (step === 3) return resources.memory > 0 && resources.disk > 0;
+    return true;
+  }
+
+  async function handleSubmit() {
+    await createMutation.mutateAsync({
+      name: basicInfo.name,
+      description: basicInfo.description || undefined,
+      userId: basicInfo.userId,
+      nodeId: nodeAlloc.nodeId,
+      allocationId: nodeAlloc.allocationId,
+      additionalAllocationIds: additionalAllocations.filter((a) => a.id !== nodeAlloc.allocationId).map((a) => a.id),
+      eggId: nestEgg.eggId,
+      image: nestEgg.image,
+      memory: resources.memory,
+      disk: resources.disk,
+      cpu: resources.cpu,
+      swap: resources.swap,
+      io: resources.io,
+      threads: resources.threads || undefined,
+      oomDisabled: resources.oomDisabled,
+      startOnCompletion,
+      skipScripts,
+      variableValues,
+    });
+  }
+
+  return (
+    <>
+      <StepIndicator current={step} steps={STEPS} />
+
+      <div className="flex-1 overflow-auto p-6">
+        <div className="mx-auto max-w-lg">
+          {step === 0 && (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-foreground">{t("serverNameLabel")} <span className="text-destructive">*</span></label>
+                <input
+                  className={inputClass()}
+                  placeholder={t("serverNamePlaceholder")}
+                  value={basicInfo.name}
+                  onChange={(e) => setBasicInfo((f) => ({ ...f, name: e.target.value }))}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-foreground">{t("descriptionLabel")}</label>
+                <input
+                  className={inputClass()}
+                  placeholder={t("descriptionPlaceholder")}
+                  value={basicInfo.description}
+                  onChange={(e) => setBasicInfo((f) => ({ ...f, description: e.target.value }))}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-foreground">{t("ownerLabel")} <span className="text-destructive">*</span></label>
+                <UserCombobox
+                  value={basicInfo.userId}
+                  onChange={(id) => setBasicInfo((f) => ({ ...f, userId: id }))}
+                />
+              </div>
+            </div>
+          )}
+
+          {step === 1 && (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-foreground">{t("nodeLabel")} <span className="text-destructive">*</span></label>
+                <DropdownMenu>
+                  <DropdownMenuTrigger className={dropdownTriggerClass()}>
+                    <span className={nodeAlloc.nodeId ? "text-foreground" : "text-muted-foreground/50"}>
+                      {nodeAlloc.nodeId ? (nodes?.find((n) => n.id === nodeAlloc.nodeId)?.name ?? t("nodePlaceholder")) : t("nodePlaceholder")}
+                    </span>
+                    <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" sideOffset={4} className={dropdownContentClass()}>
+                    {nodes?.map((n) => (
+                      <DropdownMenuItem
+                        key={n.id}
+                        onClick={() => { setNodeAlloc({ nodeId: n.id, allocationId: "" }); setAdditionalAllocations([]); }}
+                        className={dropdownItemClass()}
+                      >
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${nodeAlloc.nodeId === n.id ? "bg-blue-500" : "bg-transparent"}`} />
+                        {n.name} <span className="text-muted-foreground/50">({n.fqdn})</span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+              {nodeAlloc.nodeId && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-foreground">
+                    {t("allocationLabel")} <span className="text-destructive">*</span>
+                  </label>
+                  <AllocationCombobox
+                    nodeId={nodeAlloc.nodeId}
+                    value={nodeAlloc.allocationId}
+                    excludeIds={additionalAllocations.map((a) => a.id)}
+                    onChange={(id) => setNodeAlloc((f) => ({ ...f, allocationId: id }))}
+                    placeholder={t("allocationPlaceholder")}
+                    emptyText={t("noFreeAllocations")}
+                  />
+                  <AdditionalAllocations nodeId={nodeAlloc.nodeId} primaryId={nodeAlloc.allocationId}
+                    value={additionalAllocations} onChange={setAdditionalAllocations} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-medium text-foreground">{t("nestLabel")} <span className="text-destructive">*</span></label>
+                <DropdownMenu>
+                  <DropdownMenuTrigger className={dropdownTriggerClass()}>
+                    <span className={nestEgg.nestId ? "text-foreground" : "text-muted-foreground/50"}>
+                      {nestEgg.nestId ? (nests?.find((n) => n.id === nestEgg.nestId)?.name ?? t("nestPlaceholder")) : t("nestPlaceholder")}
+                    </span>
+                    <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" sideOffset={4} className={dropdownContentClass()}>
+                    {nests?.map((n) => (
+                      <DropdownMenuItem key={n.id} onClick={() => setNestEgg({ nestId: n.id, eggId: "", image: "" })} className={dropdownItemClass()}>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${nestEgg.nestId === n.id ? "bg-blue-500" : "bg-transparent"}`} />
+                        {n.name}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+              {nestEgg.nestId && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-foreground">{t("eggLabel")} <span className="text-destructive">*</span></label>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger className={dropdownTriggerClass()}>
+                      <span className={nestEgg.eggId ? "text-foreground" : "text-muted-foreground/50"}>
+                        {nestEgg.eggId ? (eggs?.find((e) => e.id === nestEgg.eggId)?.name ?? t("eggPlaceholder")) : t("eggPlaceholder")}
+                      </span>
+                      <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" sideOffset={4} className={dropdownContentClass()}>
+                      {eggs?.map((egg) => (
+                        <DropdownMenuItem
+                          key={egg.id}
+                          onClick={() => {
+                            const dockerImages = egg.dockerImages ? (JSON.parse(egg.dockerImages) as Record<string, string>) : {};
+                            const firstImage = Object.values(dockerImages)[0] ?? "";
+                            setNestEgg((f) => ({ ...f, eggId: egg.id, image: firstImage }));
+                          }}
+                          className={dropdownItemClass()}
+                        >
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${nestEgg.eggId === egg.id ? "bg-blue-500" : "bg-transparent"}`} />
+                          {egg.name}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              )}
+              {nestEgg.eggId && selectedEgg && (
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-foreground">{t("dockerImageLabel")} <span className="text-destructive">*</span></label>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger className={`${dropdownTriggerClass()} font-mono`}>
+                      <span className={nestEgg.image ? "truncate text-foreground" : "text-muted-foreground/50"}>
+                        {nestEgg.image
+                          ? (Object.entries(JSON.parse(selectedEgg.dockerImages ?? "{}") as Record<string, string>).find(([, img]) => img === nestEgg.image)?.[0] || nestEgg.image)
+                          : t("dockerImagePlaceholder")}
+                      </span>
+                      <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" sideOffset={4} className={dropdownContentClass()}>
+                      {Object.entries(JSON.parse(selectedEgg.dockerImages ?? "{}") as Record<string, string>).map(([alias, img]) => (
+                        <DropdownMenuItem key={img} onClick={() => setNestEgg((f) => ({ ...f, image: img }))} className={`${dropdownItemClass()} font-mono`}>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${nestEgg.image === img ? "bg-blue-500" : "bg-transparent"}`} />
+                          {alias || img}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                  {selectedEgg.description && (
+                    <p className="text-xs text-muted-foreground">{selectedEgg.description}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="flex flex-col gap-4">
+              <div className="grid grid-cols-2 gap-3">
+                {[
+                  { label: t("memoryLabel"), key: "memory", value: resources.memory },
+                  { label: t("diskLabel"), key: "disk", value: resources.disk },
+                  { label: t("cpuLabel"), key: "cpu", value: resources.cpu },
+                  { label: t("swapLabel"), key: "swap", value: resources.swap },
+                  { label: t("ioLabel"), key: "io", value: resources.io },
+                ].map(({ label, key, value }) => (
+                  <div key={key} className="flex flex-col gap-1.5">
+                    <label className="text-xs font-medium text-foreground">{label}</label>
+                    <input
+                      type="number"
+                      className={inputClass()}
+                      value={value}
+                      onChange={(e) => setResources((r) => ({ ...r, [key]: Number(e.target.value) }))}
+                    />
+                  </div>
+                ))}
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-xs font-medium text-foreground">{t("cpuThreadsLabel")}</label>
+                  <input
+                    className={inputClass(true)}
+                    placeholder={t("cpuThreadsPlaceholder")}
+                    value={resources.threads}
+                    onChange={(e) => setResources((r) => ({ ...r, threads: e.target.value }))}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {[
+                  { checked: resources.oomDisabled, key: "oomDisabled", label: t("disableOomLabel") },
+                  { checked: startOnCompletion, key: "startOnCompletion", label: t("startOnCompletionLabel") },
+                  { checked: skipScripts, key: "skipScripts", label: t("skipScriptsLabel") },
+                ].map(({ checked, key, label }) => (
+                  <label key={key} className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        if (key === "oomDisabled") setResources((r) => ({ ...r, oomDisabled: e.target.checked }));
+                        else if (key === "startOnCompletion") setStartOnCompletion(e.target.checked);
+                        else setSkipScripts(e.target.checked);
+                      }}
+                      className="h-3.5 w-3.5 rounded"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {step === 4 && selectedEgg && (
+            <div className="flex flex-col gap-4">
+              {selectedEgg.startup && (
+                <div className="rounded-lg border border-border bg-muted/20 px-3 py-2">
+                  <p className="mb-1 text-xs font-medium text-muted-foreground">{t("startupCommandLabel")}</p>
+                  <p className="font-mono text-xs text-foreground">{selectedEgg.startup}</p>
+                </div>
+              )}
+              {selectedEgg.variables.length === 0 ? (
+                <p className="text-sm text-muted-foreground">{t("noVariables")}</p>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  {selectedEgg.variables.map((v) => (
+                    <div key={v.id} className="flex flex-col gap-1.5">
+                      <label className="text-xs font-medium text-foreground">
+                        {v.name}
+                        {v.rules && <span className="ml-1.5 font-normal text-muted-foreground">({v.rules})</span>}
+                      </label>
+                      <input
+                        className={inputClass(true)}
+                        placeholder={v.defaultValue ?? ""}
+                        value={variableValues[v.envVariable] ?? ""}
+                        onChange={(e) => setVariableValues((vals) => ({ ...vals, [v.envVariable]: e.target.value }))}
+                      />
+                      {v.description && <p className="text-xs text-muted-foreground">{v.description}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 4 && !selectedEgg && (
+            <p className="text-sm text-muted-foreground">{t("loadingEggVars")}</p>
+          )}
+
+          <div className="mt-8 flex items-center gap-3">
+            {step > 0 && (
+              <button
+                type="button"
+                onClick={() => setStep((s) => s - 1)}
+                className="rounded-lg border border-border px-4 py-1.5 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+              >
+                {tc("back")}
+              </button>
+            )}
+            {step < STEPS.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => setStep((s) => s + 1)}
+                disabled={!canProceed()}
+                className="flex items-center gap-1.5 rounded-lg bg-foreground px-4 py-1.5 text-sm font-medium text-background transition-opacity hover:opacity-80 disabled:opacity-40"
+              >
+                {tc("next")}
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={createMutation.isPending}
+                className="rounded-lg bg-blue-500 px-4 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-80 disabled:opacity-40"
+              >
+                {createMutation.isPending ? tc("creating") : t("newServer")}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
